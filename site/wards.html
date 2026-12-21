@@ -335,25 +335,9 @@
   // Map
   const map = new maplibregl.Map({
     container: "map",
-    style: {
-      version: 8,
-      sources: {
-        carto: {
-          type: "raster",
-          tiles: ["https://basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}.png"],
-          tileSize: 256,
-          attribution: "&copy; OSM &copy; CARTO",
-        },
-        labels: {
-          type: "raster",
-          tiles: ["https://basemaps.cartocdn.com/dark_only_labels/{z}/{x}/{y}.png"],
-          tileSize: 256,
-        },
-      },
-      layers: [
-        { id: "carto", type: "raster", source: "carto" },
-      ],
-    },
+    // OpenFreeMap: free, no API key. (CARTO basemaps started requiring a key
+    // and served an "API KEY REQUIRED" placeholder for every tile.)
+    style: "https://tiles.openfreemap.org/styles/dark",
     center: [-79.38, 43.72],
     zoom: 9.7,
     minZoom: 8.5,
@@ -362,6 +346,9 @@
 
   map.on("load", () => {
     map.addSource("wards", { type: "geojson", data: wardsGeo });
+    // Draw wards beneath the basemap's first label layer so place names stay legible.
+    const firstSymbol = map.getStyle().layers.find(l => l.type === "symbol");
+    const beforeId = firstSymbol ? firstSymbol.id : undefined;
 
     map.addLayer({
       id: "wards-fill",
@@ -379,12 +366,11 @@
         ],
         "fill-opacity": 0.78,
       },
-    });
+    }, beforeId);
     map.addLayer({
       id: "wards-outline", type: "line", source: "wards",
       paint: { "line-color": "#0e1013", "line-width": 0.8 },
-    });
-    map.addLayer({ id: "labels", type: "raster", source: "labels" });
+    }, beforeId);
 
     map.on("click", "wards-fill", e => {
       const feat = e.features[0];
