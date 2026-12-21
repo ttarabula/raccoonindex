@@ -106,6 +106,11 @@ TIERS = [
 BASELINE_YEARS = (2019, 2022, 2023, 2024)
 BASELINE_YEARS_SQL = "(" + ",".join(str(y) for y in BASELINE_YEARS) + ")"
 
+# None of the baseline years has an ISO week 53 (2015, 2020, 2026 do), so week 53
+# borrows week 52's baseline. Apply to every iso_week used to look up a baseline.
+def baseline_week(iso_week: int) -> int:
+    return min(int(iso_week), 52)
+
 
 def assign_tier(ratio):
     """Map a seasonal ratio to (tier_level, tier_name). None → (None, None)."""
@@ -149,12 +154,17 @@ def ratio_ci(components, baseline):
 def unpack_all() -> None:
     UNPACK.mkdir(exist_ok=True)
     for y in YEARS:
+        src = RAW / f"sr{y}.zip"
         dest = UNPACK / f"SR{y}.csv"
-        if dest.exists():
+        # Re-extract when fetch.py has pulled a newer ZIP (the City refreshes
+        # the current year's file monthly).
+        if dest.exists() and dest.stat().st_mtime >= src.stat().st_mtime:
             continue
-        with zipfile.ZipFile(RAW / f"sr{y}.zip") as z:
-            name = z.namelist()[0]
-            z.extract(name, path=UNPACK)
+        with zipfile.ZipFile(src) as z:
+            name = next(n for n in z.namelist() if n.lower().endswith(".csv"))
+            with z.open(name) as fin, dest.open("wb") as fout:
+                while chunk := fin.read(1 << 20):
+                    fout.write(chunk)
 
 
 def ward_code_from_str(s: str | None) -> str | None:
@@ -321,16 +331,17 @@ def main() -> None:
         baseline AS (
             -- Seasonal baseline excludes 2020–2021 (pandemic distortions) and any
             -- pre-2019 data (44-ward model uses different geography).
-            SELECT ward, iso_week, AVG(raw_score) AS season_mean
+            -- Week 53 is folded into 52 (see baseline_week()).
+            SELECT ward, LEAST(iso_week, 52) AS bweek, AVG(raw_score) AS season_mean
             FROM scored
             WHERE iso_year IN """ + BASELINE_YEARS_SQL + """
-            GROUP BY ward, iso_week
+            GROUP BY ward, bweek
         )
         SELECT s.*,
                b.season_mean,
                CASE WHEN b.season_mean > 0 THEN s.raw_score / b.season_mean END AS seasonal_ratio
         FROM scored s
-        LEFT JOIN baseline b USING (ward, iso_week)
+        LEFT JOIN baseline b ON b.ward = s.ward AND b.bweek = LEAST(s.iso_week, 52)
         WHERE s.ward BETWEEN '01' AND '25'  -- current 25-ward model only
         ORDER BY iso_year, iso_week, ward
         """
@@ -500,6 +511,8 @@ def main() -> None:
                     vals.append(p["norm"])
         if vals:
             baseline_mean_by_week[iso_w] = sum(vals) / len(vals)
+    if 53 not in baseline_mean_by_week and 52 in baseline_mean_by_week:
+        baseline_mean_by_week[53] = baseline_mean_by_week[52]
 
     seasonal_payload = {
         "baseline_years": list(BASELINE_YEARS),
@@ -728,8 +741,8 @@ def main() -> None:
         ).fetchall()
         X_rows, ys = [], []
         for ratio_v, temp_v, precip_v, iso_w in reg_rows:
-            ht = hist_temp_by_iso_week.get(int(iso_w))
-            hp = hist_precip_by_iso_week.get(int(iso_w))
+            ht = hist_temp_by_iso_week.get(baseline_week(iso_w))
+            hp = hist_precip_by_iso_week.get(baseline_week(iso_w))
             if ht is None or hp is None:
                 continue
             X_rows.append([1.0, float(temp_v) - ht, float(precip_v) - hp])
@@ -754,8 +767,8 @@ def main() -> None:
         ).fetchone()
         weather_current_temp = float(cur_row[0]) if cur_row[0] is not None else None
         weather_current_precip = float(cur_row[1]) if cur_row[1] is not None else None
-        weather_historical_temp = hist_temp_by_iso_week.get(proj_week)
-        weather_historical_precip = hist_precip_by_iso_week.get(proj_week)
+        weather_historical_temp = hist_temp_by_iso_week.get(baseline_week(proj_week))
+        weather_historical_precip = hist_precip_by_iso_week.get(baseline_week(proj_week))
 
         exponent = 0.0
         if weather_current_temp is not None and weather_historical_temp is not None:
@@ -776,7 +789,7 @@ def main() -> None:
         SELECT AVG(city_raw) FROM weekly_city
         WHERE iso_year IN {BASELINE_YEARS_SQL} AND iso_week = ?
         """,
-        [proj_week],
+        [baseline_week(proj_week)],
     ).fetchone()
     proj_baseline = float(proj_baseline_row[0]) if proj_baseline_row[0] is not None else None
 
@@ -837,9 +850,10 @@ def main() -> None:
     (PROC / "index_summary.json").write_text(
         json.dumps(summary, indent=2, default=_json_default)
     )
+    ratio_str = f"{city_ratio_now:.2f}×" if city_ratio_now is not None else "n/a"
     print(
         f"Wrote {PROC / 'index_summary.json'} — "
-        f"tier {tier_level} {tier_name}, city ratio {city_ratio_now:.2f}×"
+        f"tier {tier_level} {tier_name}, city ratio {ratio_str}"
     )
 
 

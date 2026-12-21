@@ -1,8 +1,16 @@
 """Fetch Toronto Open Data sources for raccoonindex.
 
 Downloads the 311 Customer-Initiated yearly ZIPs, the Animal Services CSV, and
-the 311 SR code reference. Idempotent: skips files already on disk.
+the 311 SR code reference. Idempotent: skips files already on disk, except
+311 yearly ZIPs, which are re-downloaded when CKAN reports a newer version.
+
+The 311 yearly resource list is discovered via the CKAN API, because the City
+publishes each new year as a *new* resource (new ID) around January 8. A
+hardcoded list silently freezes the index at the end of the last listed year.
 """
+import datetime
+import os
+import re
 from pathlib import Path
 import requests
 
@@ -10,8 +18,13 @@ RAW = Path(__file__).resolve().parent.parent / "data" / "raw"
 
 # 311 Service Requests — Customer Initiated (yearly ZIPs, FSA + ward geography)
 SR_DS = "2e54bc0e-4399-4076-b717-351df5918ae7"  # parent dataset UUID
+SR_PACKAGE = "311-service-requests-customer-initiated"
+CKAN_API = "https://ckan0.cf.opendata.inter.prod-toronto.ca/api/3/action/package_show"
 CKAN_BASE = f"https://ckan0.cf.opendata.inter.prod-toronto.ca/dataset/{SR_DS}/resource"
-SR_YEARS = {
+# Earliest year we pull. 2015–2018 use the old 44-ward model and only feed EDA.
+SR_MIN_YEAR = 2015
+# Fallback only — used if the CKAN API is unreachable. Not the source of truth.
+SR_YEARS_FALLBACK = {
     2026: "99b7f283-7345-4f5a-a126-d078ed4f3419",
     2025: "f3db05ab-2588-4159-89f7-56c74d1d8201",
     2024: "f46b640d-d465-4f8b-9db5-5000a08295cd",
@@ -63,17 +76,63 @@ WARD_PROFILES_URL = (
 )
 
 
-def download(name: str, url: str) -> None:
+def discover_sr_resources() -> dict[int, dict]:
+    """Year → {"url", "last_modified"} for each yearly 311 ZIP listed in CKAN."""
+    try:
+        r = requests.get(CKAN_API, params={"id": SR_PACKAGE}, timeout=60)
+        r.raise_for_status()
+        resources = r.json()["result"]["resources"]
+    except (requests.exceptions.RequestException, KeyError, ValueError) as e:
+        print(f"CKAN package_show failed ({e}); using fallback resource list")
+        return {
+            y: {"url": f"{CKAN_BASE}/{rid}/download/sr{y}.zip", "last_modified": None}
+            for y, rid in SR_YEARS_FALLBACK.items()
+        }
+    found: dict[int, dict] = {}
+    for res in resources:
+        if (res.get("format") or "").upper() != "ZIP":
+            continue
+        m = re.search(r"\b(20\d\d)\b", res.get("name") or "")
+        if not m or int(m.group(1)) < SR_MIN_YEAR:
+            continue
+        found[int(m.group(1))] = {
+            "url": res["url"],
+            "last_modified": res.get("last_modified"),
+        }
+    if not found:
+        raise RuntimeError("CKAN listed no yearly 311 ZIP resources — schema changed?")
+    return dict(sorted(found.items(), reverse=True))
+
+
+def _is_stale(out: Path, last_modified: str | None) -> bool:
+    """True if CKAN's last_modified (UTC) is newer than the local file's mtime."""
+    if not last_modified:
+        return False
+    try:
+        remote = datetime.datetime.fromisoformat(last_modified).replace(
+            tzinfo=datetime.timezone.utc
+        )
+    except ValueError:
+        return False
+    local = datetime.datetime.fromtimestamp(out.stat().st_mtime, datetime.timezone.utc)
+    return remote > local
+
+
+def download(name: str, url: str, last_modified: str | None = None) -> None:
     out = RAW / name
     if out.exists():
-        print(f"skip {name} ({out.stat().st_size / 1e6:.1f} MB)")
-        return
+        if not _is_stale(out, last_modified):
+            print(f"skip {name} ({out.stat().st_size / 1e6:.1f} MB)")
+            return
+        print(f"stale {name} — CKAN updated {last_modified}")
     print(f"download -> {name}")
+    tmp = out.with_suffix(out.suffix + ".part")
     with requests.get(url, stream=True, timeout=300) as r:
         r.raise_for_status()
-        with out.open("wb") as f:
+        with tmp.open("wb") as f:
             for chunk in r.iter_content(chunk_size=1 << 20):
                 f.write(chunk)
+    os.replace(tmp, out)
     print(f"  done: {out.stat().st_size / 1e6:.1f} MB")
 
 
@@ -86,9 +145,10 @@ def main() -> None:
     download("ravine-protection-area.zip", RAVINE_URL)
     download("ward-profiles-2021.xlsx", WARD_PROFILES_URL)
 
-    for year, rid in SR_YEARS.items():
-        url = f"{CKAN_BASE}/{rid}/download/sr{year}.zip"
-        download(f"sr{year}.zip", url)
+    sr = discover_sr_resources()
+    print(f"311 yearly resources: {min(sr)}–{max(sr)} ({len(sr)} files)")
+    for year, res in sr.items():
+        download(f"sr{year}.zip", res["url"], res["last_modified"])
 
 
 if __name__ == "__main__":
