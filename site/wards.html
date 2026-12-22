@@ -166,7 +166,7 @@
   <h1>Ward Breakdown</h1>
   <div class="sub">Per-ward activity, current week.</div>
   <div class="period" id="period-label">loading…</div>
-  <div style="color:var(--dim);font-size:0.78rem;font-style:italic;margin-top:0.4rem">Toronto 311 publishes on a 2–3 week delay; this is the latest complete week.</div>
+  <div id="lag-note" style="color:var(--dim);font-size:0.78rem;font-style:italic;margin-top:0.4rem">Toronto publishes 311 data once a month; this is the latest complete week.</div>
 </header>
 
 <main>
@@ -219,6 +219,15 @@
     overflowing litter bins).
   </p>
   <p>
+    The City renamed most waste and wildlife request types in 2025–26, so each
+    category maps both the old and new names. Missed pickup counts garbage and
+    green bins only — not furniture, yard waste or Christmas trees, which
+    raccoons have shown no interest in, and not recycling, which left the 311
+    system when Ontario moved Blue Box collection to producers in 2026.
+    Illegal dumping excludes the private-property and pollution-spill
+    categories added in 2025, which have no equivalent in the baseline years.
+  </p>
+  <p>
     The <em>vs. seasonal</em> column is the ward's current score divided by its
     2019 + 2022–2024 average for this ISO week. 2020–2021 are excluded because
     pandemic-era 311 patterns were badly non-representative. Values above 1.0
@@ -229,8 +238,10 @@
   <p>
     The current-week projection on the home page blends a 4-week trailing mean
     with a weather adjustment fit on Toronto City daily temperature and
-    precipitation (n ≈ 200 baseline-year weeks, β_temp ≈ 0.027 log-ratio per °C,
-    β_precip ≈ 0.001 per mm, R² ≈ 0.17). Temperature is the dominant signal;
+    precipitation (n = <span id="wx-n">~200</span> baseline-year weeks,
+    β<sub>temp</sub> = <span id="wx-bt">—</span> log-ratio per °C,
+    β<sub>precip</sub> = <span id="wx-bp">—</span> per mm,
+    R² = <span id="wx-r2">—</span>). Temperature is the dominant signal;
     precipitation adds almost nothing after controlling for it, because in
     Toronto warm weeks tend to be wet weeks. Weather is observed, not
     forecast — we only use temps through the current week.
@@ -307,9 +318,32 @@
     fetch("data/dayofweek.json").then(r => r.json()),
   ]);
 
+  // Weather-fit stats in the methodology, from the latest build.
+  fetch("data/index_summary.json").then(r => r.json()).then(s => {
+    const w = s.projection && s.projection.weather;
+    if (!w || w.r_squared == null) return;
+    const set = (id, v) => { document.getElementById(id).textContent = v; };
+    set("wx-n", w.n_fit);
+    set("wx-bt", Number(w.beta_temp).toFixed(3));
+    set("wx-bp", Number(w.beta_precip).toFixed(3));
+    set("wx-r2", Number(w.r_squared).toFixed(2));
+  }).catch(() => {});
+
   // Period label
   const periodEl = document.getElementById("period-label");
   periodEl.textContent = `Week of ${formatIsoWeekStart(indexData.iso_year, indexData.iso_week)} · ${indexData.wards.length} wards`;
+
+  // "Data as of" note: the City refreshes 311 monthly, so say when it last did.
+  function formatDate(iso) {
+    const [y, m, d] = iso.split("-").map(Number);
+    return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString("en-CA", {
+      month: "short", day: "numeric", year: "numeric", timeZone: "UTC",
+    });
+  }
+  if (indexData.source_refreshed) {
+    document.getElementById("lag-note").textContent =
+      `Toronto publishes 311 data once a month (last refresh ${formatDate(indexData.source_refreshed)}); this is the latest complete week.`;
+  }
 
   function formatIsoWeekStart(isoYear, isoWeek) {
     const jan4 = new Date(Date.UTC(isoYear, 0, 4));

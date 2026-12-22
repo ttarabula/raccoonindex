@@ -35,16 +35,21 @@ UNPACK = RAW / "_unpacked"
 PROC = ROOT / "data" / "processed"
 WEATHER_DAILY = RAW / "weather_daily.csv"
 WARD_PROFILES_XLSX = RAW / "ward-profiles-2021.xlsx"
+SR_META = RAW / "sr_source_meta.json"  # written by fetch.py
 PROC.mkdir(parents=True, exist_ok=True)
 
 YEARS = sorted(int(p.stem[2:]) for p in RAW.glob("sr20*.zip"))
 
 # Canonical category → list of regex patterns matching raw SR Type (case-insensitive).
 # Patterns are ORed; first match wins; unmatched rows are dropped from the index.
+# The City renamed most waste/wildlife SR types in 2025–26, so each category lists
+# both the old and new names. scripts/check_taxonomy.py flags new SR types that
+# look relevant but match nothing — run it (CI does) after the City renames again.
 CATEGORIES: dict[str, list[str]] = {
     "wildlife_cadaver": [
         r"^cadaver\s*[-\s]*wildlife$",
         r"^pick up dead wildlife$",
+        r"^dead wildlife in a park$",          # split out of "Pick up Dead Wildlife" in 2026
         r"^dead animal on expressway$",
     ],
     "wildlife_injured": [
@@ -53,11 +58,12 @@ CATEGORIES: dict[str, list[str]] = {
     ],
     "wildlife_nuisance": [
         r"^disturbing/injuring/feeding wildlife\b",
+        r"^feeding wildlife on private and public property$",
         r"^dangerous or trapped wildlife\b",
     ],
     "bin_damage": [
         r"^residential:\s*bin:\s*repair or replace\b",
-        r"^residential bin (lid|body or handle|wheel) damaged$",
+        r"^residential bin (lid|body or handle|wheel|metal bar) damaged$",
     ],
     "illegal_dumping": [
         r"\billegal dumping\b",
@@ -77,6 +83,25 @@ CATEGORIES: dict[str, list[str]] = {
         r"/\s*missed\s*$",
         r"\s+missed on the whole street\b",
         r"\bwhole street\b.*\bnot picked up\b",
+    ],
+}
+
+# Per-category exclusions: an SR type matching an include pattern above is still
+# dropped from that category if it matches one of these. RE2 has no lookahead,
+# so this is how we say "missed pickup, but only for things raccoons eat".
+EXCLUDES: dict[str, list[str]] = {
+    "illegal_dumping": [
+        r"private property",     # bylaw complaint category added 2025; not street-level
+        r"pollution spill",      # hazmat response, added 2025
+    ],
+    "garbage_missed": [
+        # Keep garbage + organics only. Furniture, oversized/e-waste, trees and yard
+        # waste aren't raccoon food; recycling moved to producer responsibility
+        # (Circular Materials) in 2026 and vanished from 311, so including it would
+        # break the series.
+        r"furniture", r"oversized", r"electronic", r"e-?waste", r"xmas", r"christmas",
+        r"yard waste", r"hazardous", r"cardboard",
+        r"recycl",               # incl. Org&Recycle combos, which also vanished in 2026
     ],
 }
 
@@ -110,6 +135,19 @@ BASELINE_YEARS_SQL = "(" + ",".join(str(y) for y in BASELINE_YEARS) + ")"
 # borrows week 52's baseline. Apply to every iso_week used to look up a baseline.
 def baseline_week(iso_week: int) -> int:
     return min(int(iso_week), 52)
+
+
+def category_case_sql(col: str) -> str:
+    """SQL CASE mapping a lower-cased SR type column to its category (or NULL)."""
+    lines = []
+    for cat, patterns in CATEGORIES.items():
+        inc = "|".join(f"({p})" for p in patterns)
+        cond = f"regexp_matches({col}, '{inc}')"
+        if EXCLUDES.get(cat):
+            exc = "|".join(f"({p})" for p in EXCLUDES[cat])
+            cond += f" AND NOT regexp_matches({col}, '{exc}')"
+        lines.append(f"WHEN {cond} THEN '{cat}'")
+    return "CASE\n" + "\n".join(lines) + "\nEND"
 
 
 def assign_tier(ratio):
@@ -213,8 +251,18 @@ def load_ward_populations() -> dict[str, int]:
     return pops
 
 
+def load_source_refreshed() -> str | None:
+    """Date (YYYY-MM-DD) the City last refreshed the 311 dataset, per CKAN."""
+    try:
+        meta = json.loads(SR_META.read_text())
+        return str(meta["last_refreshed"])[:10]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def main() -> None:
     unpack_all()
+    source_refreshed = load_source_refreshed()
     populations = load_ward_populations()
     if populations:
         print(
@@ -244,11 +292,7 @@ def main() -> None:
     con.execute(f"CREATE OR REPLACE VIEW sr_all AS {union_sql}")
 
     # Build category CASE expression from the CATEGORIES dict.
-    case_lines = []
-    for cat, patterns in CATEGORIES.items():
-        joined = "|".join(f"({p})" for p in patterns)
-        case_lines.append(f"WHEN regexp_matches(LOWER(sr_type), '{joined}') THEN '{cat}'")
-    case_sql = "CASE\n" + "\n".join(case_lines) + "\nEND"
+    case_sql = category_case_sql("LOWER(sr_type)")
 
     con.execute(
         f"""
@@ -409,6 +453,7 @@ def main() -> None:
     index_latest = {
         "iso_year": latest_y,
         "iso_week": latest_w,
+        "source_refreshed": source_refreshed,
         "weights": WEIGHTS,
         "wards": [_ward_entry(row) for row in latest],
     }
@@ -834,6 +879,7 @@ def main() -> None:
     summary = {
         "iso_year": latest_y,
         "iso_week": latest_w,
+        "source_refreshed": source_refreshed,
         "city_raw_score": city_raw_now,
         "city_seasonal_ratio": city_ratio_now,
         "city_seasonal_ratio_ci_low": city_ci_low,

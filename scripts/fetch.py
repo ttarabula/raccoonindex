@@ -9,12 +9,15 @@ publishes each new year as a *new* resource (new ID) around January 8. A
 hardcoded list silently freezes the index at the end of the last listed year.
 """
 import datetime
+import json
 import os
 import re
 from pathlib import Path
 import requests
 
 RAW = Path(__file__).resolve().parent.parent / "data" / "raw"
+# Written on each successful CKAN lookup; build.py surfaces it as "data as of".
+SR_META = RAW / "sr_source_meta.json"
 
 # 311 Service Requests — Customer Initiated (yearly ZIPs, FSA + ward geography)
 SR_DS = "2e54bc0e-4399-4076-b717-351df5918ae7"  # parent dataset UUID
@@ -81,7 +84,8 @@ def discover_sr_resources() -> dict[int, dict]:
     try:
         r = requests.get(CKAN_API, params={"id": SR_PACKAGE}, timeout=60)
         r.raise_for_status()
-        resources = r.json()["result"]["resources"]
+        result = r.json()["result"]
+        resources = result["resources"]
     except (requests.exceptions.RequestException, KeyError, ValueError) as e:
         print(f"CKAN package_show failed ({e}); using fallback resource list")
         return {
@@ -101,6 +105,11 @@ def discover_sr_resources() -> dict[int, dict]:
         }
     if not found:
         raise RuntimeError("CKAN listed no yearly 311 ZIP resources — schema changed?")
+    SR_META.write_text(json.dumps({
+        "last_refreshed": result.get("last_refreshed")
+            or found[max(found)]["last_modified"],
+        "refresh_rate": result.get("refresh_rate"),
+    }, indent=2))
     return dict(sorted(found.items(), reverse=True))
 
 

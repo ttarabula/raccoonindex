@@ -272,7 +272,7 @@
     </div>
     <div class="status-line" id="status-line">Loading weekly readings…</div>
     <div class="period-stamp" id="period-stamp">—</div>
-    <div class="lag-note" id="lag-note">Toronto 311 publishes on a 2–3 week delay; this is the latest complete week.</div>
+    <div class="lag-note" id="lag-note">Toronto publishes 311 data once a month; this is the latest complete week.</div>
 
     <div class="confirmed" id="confirmed-block" style="display:none">
       <div class="conf-k">Last confirmed · <span id="conf-period">—</span></div>
@@ -369,6 +369,18 @@
     });
   }
 
+  // "Data as of" note: the City refreshes 311 monthly, so say when it last did.
+  function formatDate(iso) {
+    const [y, m, d] = iso.split("-").map(Number);
+    return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString("en-CA", {
+      month: "short", day: "numeric", year: "numeric", timeZone: "UTC",
+    });
+  }
+  if (summary.source_refreshed) {
+    document.getElementById("lag-note").textContent =
+      `Toronto publishes 311 data once a month (last refresh ${formatDate(summary.source_refreshed)}); this is the latest complete week.`;
+  }
+
   // Decide what to feature in the hero: a projection for the current week if we
   // have one newer than the latest confirmed week; otherwise the confirmed value.
   const hasProjection = summary.projection &&
@@ -427,7 +439,7 @@
       }
     }
     document.getElementById("status-line").textContent =
-      `Estimate from the trailing ${p.trailing_weeks}-week trend.${weatherBit} Actual 311 data for this week won't publish for ~2–3 weeks.`;
+      `Estimate from the trailing ${p.trailing_weeks}-week trend.${weatherBit} The City publishes 311 data monthly, so actual figures for this week arrive in 2–6 weeks.`;
     document.getElementById("period-stamp").textContent =
       `Estimated · Week of ${formatIsoWeekStart(hero.iso_year, hero.iso_week)}`;
     document.getElementById("lag-note").style.display = "none";

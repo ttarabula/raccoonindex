@@ -2,9 +2,13 @@ name: Build and deploy
 
 on:
   schedule:
-    # Mondays at 10:00 UTC (5–6 AM Toronto depending on DST) — the city's 311
-    # data is typically settled for the prior week by then.
+    # Mondays at 10:00 UTC (5–6 AM Toronto depending on DST). The City only
+    # refreshes 311 monthly, but the weekly run still moves the current-week
+    # projection forward and picks up new weather.
     - cron: "0 10 * * 1"
+    # The City's monthly 311 refresh lands around the 8th (~21:00 UTC); catch it
+    # the next morning instead of waiting for Monday.
+    - cron: "0 10 9 * *"
   workflow_dispatch:
   push:
     branches: [main]
@@ -44,6 +48,10 @@ jobs:
 
       - name: Build index
         run: uv run python scripts/build.py
+
+      - name: Check 311 taxonomy for renamed / new SR types
+        # Warnings only — shows up as annotations on the run, never blocks a deploy.
+        run: uv run python scripts/check_taxonomy.py
 
       - name: Export site data
         run: uv run python scripts/export_site.py
